@@ -3,7 +3,7 @@ defmodule HTTPClient.Adapters.Finch do
   Implementation of `HTTPClient.Adapter` behaviour using Finch HTTP client.
   """
 
-  alias HTTPClient.{Error, Response}
+  alias HTTPClient.{Error, Response, Sleeper}
 
   @type method() :: Finch.Request.method()
   @type url() :: Finch.Request.url()
@@ -14,6 +14,13 @@ defmodule HTTPClient.Adapters.Finch do
   @behaviour HTTPClient.Adapter
 
   @delay 1000
+
+  # The steps pipeline calls these two. `request/5` and the other callbacks do not use them.
+  @doc false
+  defdelegate perform_request(request), to: __MODULE__.Steps
+
+  @doc false
+  defdelegate proxy(request), to: __MODULE__.Steps
 
   @impl true
   def request(method, url, body, headers, options) do
@@ -60,21 +67,18 @@ defmodule HTTPClient.Adapters.Finch do
       {:ok, %{status: status, body: body, headers: headers}} ->
         {:ok, %Response{status: status, body: body, headers: headers, request_url: url}}
 
-      {:error,
-       %Mint.HTTPError{
-         reason: {:proxy, _}
-       }} ->
+      {:error, %Finch.HTTPError{reason: {:proxy, _}}} ->
         case attempt < 5 do
           true ->
-            Process.sleep(attempt * @delay)
+            Sleeper.sleep(attempt * @delay)
             perform_request(method, url, headers, body, options, attempt + 1)
 
           false ->
-            {:error, %Error{reason: :proxy_error}}
+            {:error, %Error{reason: :proxy_error, kind: :proxy}}
         end
 
       {:error, error} ->
-        {:error, %Error{reason: error.reason}}
+        {:error, %Error{reason: error.reason, kind: Error.kind(error)}}
     end
   end
 

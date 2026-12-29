@@ -16,7 +16,7 @@ defmodule HTTPClient.Adapter do
   """
 
   alias HTTPClient.Adapters.{Finch, HTTPoison}
-  alias HTTPClient.{Error, Response, Telemetry}
+  alias HTTPClient.{Error, Request, Response, Steps, Telemetry, Test}
   alias NimbleOptions.ValidationError
 
   @typedoc """
@@ -103,55 +103,113 @@ defmodule HTTPClient.Adapter do
       type: {:in, [:finch, :httpoison]},
       doc: "Implementation of adapter to use.",
       default: :httpoison
+    ],
+    pipeline: [
+      type: {:in, [:legacy, :steps]},
+      doc: """
+      With `:steps`, each request runs through the `HTTPClient.Steps` pipeline: retry, \
+      redirects, body decoding. With `:legacy`, the adapter sends the request directly, \
+      as before v0.4, and an option of the steps raises `ArgumentError`.\
+      """,
+      default: :legacy
     ]
   ]
 
   @doc """
   Sets HTTP client implementation adapter based on the use options.
 
+  Returns the adapter module, or `{:steps, module}` with `pipeline: :steps`.
+
   ### Using options
   #{NimbleOptions.docs(@config_schema)}
   """
   def set(opts) do
     with {:ok, valid} <- NimbleOptions.validate(opts, @config_schema) do
-      adapter_mod(valid[:adapter])
+      client(adapter_mod(valid[:adapter]), valid[:pipeline])
     else
       {:error, %ValidationError{message: message}} ->
         raise ArgumentError, "got invalid configuration for HTTPClient #{message}"
     end
   end
 
+  defp client(adapter, :steps), do: {:steps, adapter}
+  defp client(adapter, :legacy), do: adapter
+
   @doc false
+  def request({:steps, adapter}, method, url, body, headers, options) do
+    run_steps(adapter, method, url, body: body, headers: headers, options: options)
+  end
+
   def request(adapter, method, url, body, headers, options) do
-    perform(adapter, :request, [method, url, body, headers, options])
+    perform(adapter, :request, [method, Test.rewrite(url), body, headers, options])
   end
 
   @doc false
+  def get({:steps, adapter}, url, headers, options) do
+    run_steps(adapter, :get, url, headers: headers, options: options)
+  end
+
   def get(adapter, url, headers, options) do
-    perform(adapter, :get, [url, headers, options])
+    perform(adapter, :get, [Test.rewrite(url), headers, options])
   end
 
   @doc false
+  def post({:steps, adapter}, url, body, headers, options) do
+    run_steps(adapter, :post, url, body: body, headers: headers, options: options)
+  end
+
   def post(adapter, url, body, headers, options) do
-    perform(adapter, :post, [url, body, headers, options])
+    perform(adapter, :post, [Test.rewrite(url), body, headers, options])
   end
 
   @doc false
+  def put({:steps, adapter}, url, body, headers, options) do
+    run_steps(adapter, :put, url, body: body, headers: headers, options: options)
+  end
+
   def put(adapter, url, body, headers, options) do
-    perform(adapter, :put, [url, body, headers, options])
+    perform(adapter, :put, [Test.rewrite(url), body, headers, options])
   end
 
   @doc false
+  def patch({:steps, adapter}, url, body, headers, options) do
+    run_steps(adapter, :patch, url, body: body, headers: headers, options: options)
+  end
+
   def patch(adapter, url, body, headers, options) do
-    perform(adapter, :patch, [url, body, headers, options])
+    perform(adapter, :patch, [Test.rewrite(url), body, headers, options])
   end
 
   @doc false
+  def delete({:steps, adapter}, url, headers, options) do
+    run_steps(adapter, :delete, url, headers: headers, options: options)
+  end
+
   def delete(adapter, url, headers, options) do
-    perform(adapter, :delete, [url, headers, options])
+    perform(adapter, :delete, [Test.rewrite(url), headers, options])
+  end
+
+  # The legacy adapters take `:params` and `:proxy` themselves. They ignore each other step
+  # option with no error, so a module that lacks `pipeline: :steps` loses its retry in silence.
+  @steps_only Steps.step_options() -- [:params, :proxy]
+
+  defp check_legacy_options!(options) do
+    case Enum.find(options, &steps_only?/1) do
+      nil -> :ok
+      {key, _value} -> raise ArgumentError, legacy_option_message(key)
+    end
+  end
+
+  defp steps_only?({key, _value}), do: key in @steps_only
+  defp steps_only?(_option), do: false
+
+  defp legacy_option_message(key) do
+    "the #{inspect(key)} option needs the steps pipeline, and this module uses the legacy " <>
+      "pipeline, which ignores it. Add `pipeline: :steps` to its `use HTTPClient` line"
   end
 
   defp perform(adapter, method, args) do
+    check_legacy_options!(List.last(args))
     metadata = %{adapter: adapter, args: args, method: method}
     start_time = Telemetry.start(:request, metadata)
 
@@ -167,6 +225,13 @@ defmodule HTTPClient.Adapter do
         Telemetry.stop(:request, start_time, metadata)
         error_response
     end
+  end
+
+  defp run_steps(adapter, method, url, options) do
+    adapter
+    |> Request.build(method, Test.rewrite(url), options)
+    |> Steps.put_default_steps()
+    |> Request.run()
   end
 
   defp adapter_mod(:finch), do: HTTPClient.Adapters.Finch

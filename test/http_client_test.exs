@@ -3,7 +3,9 @@ defmodule HTTPClientTest do
 
   doctest HTTPClient
 
+  alias HTTPClient.Error
   alias HTTPClient.Response
+  alias HTTPClientTest.TelemetryForwarder
 
   setup do
     {:ok, ambush: Ambush.open()}
@@ -68,6 +70,15 @@ defmodule HTTPClientTest do
     end
   end
 
+  test "an error has the reason of the adapter and its kind", %{ambush: ambush} do
+    Ambush.down(ambush)
+
+    for client <- [TestDefaultRequest, TestFinchRequest] do
+      assert {:error, %Error{reason: :econnrefused, kind: :econnrefused}} =
+               client.get(endpoint(ambush), [], [])
+    end
+  end
+
   describe "telemetry" do
     setup %{ambush: ambush} do
       Ambush.expect_once(ambush, "GET", "/", fn conn ->
@@ -78,70 +89,49 @@ defmodule HTTPClientTest do
     end
 
     test "reports request events", %{ambush: ambush} do
-      {test_name, _arity} = __ENV__.function
-
-      parent = self()
-      ref = make_ref()
-
-      handler = fn event, measurements, meta, _config ->
-        case event do
-          [:http_client, :request, :start] ->
-            assert is_integer(measurements.system_time)
-            assert meta.adapter == HTTPClient.Adapters.HTTPoison
-
-            assert meta.args == [
-                     endpoint(ambush),
-                     [{"content-type", "application/json"}],
-                     [params: %{a: 1, b: 2}, basic_auth: {"username", "password"}]
-                   ]
-
-            assert meta.method == :get
-            send(parent, {ref, :start})
-
-          [:http_client, :request, :stop] ->
-            assert is_integer(measurements.duration)
-            assert meta.adapter == HTTPClient.Adapters.HTTPoison
-
-            assert meta.args == [
-                     endpoint(ambush),
-                     [{"content-type", "application/json"}],
-                     [params: %{a: 1, b: 2}, basic_auth: {"username", "password"}]
-                   ]
-
-            assert meta.method == :get
-            assert meta.status_code == 200
-            send(parent, {ref, :stop})
-
-          _ ->
-            flunk("Unknown event")
-        end
-      end
-
-      :telemetry.attach_many(
-        to_string(test_name),
-        [
-          [:http_client, :request, :start],
-          [:http_client, :request, :stop]
-        ],
-        handler,
-        nil
-      )
+      TelemetryForwarder.attach()
 
       headers = [{"content-type", "application/json"}]
       options = [params: %{a: 1, b: 2}, basic_auth: {"username", "password"}]
 
       assert {:ok, %{status: 200}} = TestDefaultRequest.get(endpoint(ambush), headers, options)
-      assert_receive {^ref, :start}
-      assert_receive {^ref, :stop}
 
-      :telemetry.detach(to_string(test_name))
+      assert_received {:telemetry, :start, measurements, meta}
+      assert is_integer(measurements.system_time)
+      assert meta.adapter == HTTPClient.Adapters.HTTPoison
+      assert meta.method == :get
+      assert meta.args == [endpoint(ambush), headers, options]
+
+      assert_received {:telemetry, :stop, measurements, meta}
+      assert is_integer(measurements.duration)
+      assert meta.adapter == HTTPClient.Adapters.HTTPoison
+      assert meta.method == :get
+      assert meta.status_code == 200
+      assert meta.args == [endpoint(ambush), headers, options]
+    end
+  end
+
+  describe "an option of the steps" do
+    test "raises in a module with the legacy pipeline", %{ambush: ambush} do
+      url = endpoint(ambush)
+
+      for module <- [TestFinchRequest, TestDefaultRequest], option <- [retry: false, raw: true] do
+        assert_raise ArgumentError, ~r/needs the steps pipeline.*pipeline: :steps/s, fn ->
+          module.post(url, "{}", [], [option])
+        end
+      end
     end
   end
 
   describe "response" do
     test "same for all adapters", %{ambush: ambush} do
+      # The server adds the current second, which can change between the two requests.
+      date = Calendar.strftime(DateTime.utc_now(), "%a, %d %b %Y %H:%M:%S GMT")
+
       Ambush.expect(ambush, "POST", "/", fn conn ->
-        Plug.Conn.send_resp(conn, 200, "OK")
+        conn
+        |> Plug.Conn.put_resp_header("date", date)
+        |> Plug.Conn.send_resp(200, "OK")
       end)
 
       headers = [{"content-type", "application/json"}]
